@@ -40,7 +40,12 @@ def pcc_points(kappa, length, n=50, base_angle=np.pi / 2, base_xy=(0.0, 0.0)):
         Array (n, 2).
     """
     s = np.linspace(0.0, length, n)
-    return backbone_from_angles(base_angle + kappa * s, s[1] - s[0], base_xy)
+    turn = kappa * s
+    # Arc chord at each sample: length times sinc(half turn), aimed along
+    # the bisector of the starting and ending tangents. This also handles kappa = 0.
+    chord = s * np.sinc(turn / (2 * np.pi))
+    angle = base_angle + turn / 2
+    return np.column_stack((chord * np.cos(angle), chord * np.sin(angle))) + base_xy
 
 
 def poly_curvature_points(coeffs, length, n=50, base_angle=np.pi / 2, base_xy=(0.0, 0.0)):
@@ -94,6 +99,8 @@ def cosserat_planar_static(length, bending_stiffness, tendon_moment, weight_per_
     """
     ds = length / (n - 1)
     pts = pcc_points(tendon_moment / bending_stiffness, length, n, base_angle, base_xy)
+    if weight_per_length == 0:
+        return pts
     for _ in range(iterations):
         x = pts[:, 0]
         # integral of (x(t) - x(s)) dt for t in [s, L], trapezoid, computed by suffix sums

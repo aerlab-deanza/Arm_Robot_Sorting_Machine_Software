@@ -58,7 +58,7 @@ def min_cap_brightness(straight_tray_hsv, min_brightness):
     return tray_brightness, cap_min_brightness
 
 
-def make_color_masks(straight_tray, min_saturation, min_brightness):
+def make_color_masks(straight_tray, min_saturation, min_brightness, color_ranges=None):
     """Mark the red, blue and purple pixels in the straightened tray.
 
     Each mask is cleaned up: lone specks are removed and small gaps inside a
@@ -70,7 +70,8 @@ def make_color_masks(straight_tray, min_saturation, min_brightness):
             use their own limits, ``RED_MIN_SATURATION`` and
             ``BLUE_MIN_SATURATION``.
         min_brightness: Lowest brightness for any cap pixel (0-255); raised
-            further by min_cap_brightness().
+            further by min_cap_brightness() for the default classifier.
+        color_ranges: Optional labeled HSV intervals measured on the current setup.
 
     Returns:
         A tuple ``(masks, tray_brightness, cap_min_brightness)``. ``masks`` is
@@ -82,39 +83,55 @@ def make_color_masks(straight_tray, min_saturation, min_brightness):
     hsv = cv2.cvtColor(straight_tray, cv2.COLOR_BGR2HSV)
     tray_brightness, cap_min_brightness = min_cap_brightness(hsv, min_brightness)
 
-    # Strongly colored pixels in the upper hue band: red under a blue color cast.
-    red_in_purple_band = cv2.inRange(
-        hsv, np.array([RED_HIGH_HUE_MIN, RED_HIGH_HUE_MIN_SATURATION, cap_min_brightness],
-                      dtype=np.uint8),
-        np.array([PURPLE_MAX_HUE, 255, 255], dtype=np.uint8),
-    )
-    purple = cv2.inRange(
-        hsv, np.array([PURPLE_MIN_HUE, min_saturation, cap_min_brightness], dtype=np.uint8),
-        np.array([PURPLE_MAX_HUE, 255, 255], dtype=np.uint8),
-    )
-    masks = {
-        # Red sits at both ends of the hue scale, so it needs two ranges, plus
-        # the strongly colored part of the purple band.
-        "red": cv2.bitwise_or(
-            cv2.bitwise_or(
-                cv2.inRange(
-                    hsv, np.array([0, RED_MIN_SATURATION, cap_min_brightness], dtype=np.uint8),
-                    np.array([RED_MAX_HUE, 255, 255], dtype=np.uint8),
+    if color_ranges is None:
+        # Strongly colored pixels in the upper hue band: red under a blue color cast.
+        red_in_purple_band = cv2.inRange(
+            hsv, np.array([RED_HIGH_HUE_MIN, RED_HIGH_HUE_MIN_SATURATION, cap_min_brightness],
+                          dtype=np.uint8),
+            np.array([PURPLE_MAX_HUE, 255, 255], dtype=np.uint8),
+        )
+        purple = cv2.inRange(
+            hsv, np.array([PURPLE_MIN_HUE, min_saturation, cap_min_brightness], dtype=np.uint8),
+            np.array([PURPLE_MAX_HUE, 255, 255], dtype=np.uint8),
+        )
+        masks = {
+            # Red sits at both ends of the hue scale, so it needs two ranges, plus
+            # the strongly colored part of the purple band.
+            "red": cv2.bitwise_or(
+                cv2.bitwise_or(
+                    cv2.inRange(
+                        hsv, np.array([0, RED_MIN_SATURATION, cap_min_brightness], dtype=np.uint8),
+                        np.array([RED_MAX_HUE, 255, 255], dtype=np.uint8),
+                    ),
+                    cv2.inRange(
+                        hsv, np.array([PURPLE_MAX_HUE + 1, RED_MIN_SATURATION, cap_min_brightness],
+                                      dtype=np.uint8),
+                        np.array([179, 255, 255], dtype=np.uint8),
+                    ),
                 ),
-                cv2.inRange(
-                    hsv, np.array([PURPLE_MAX_HUE + 1, RED_MIN_SATURATION, cap_min_brightness],
-                                  dtype=np.uint8),
-                    np.array([179, 255, 255], dtype=np.uint8),
-                ),
+                red_in_purple_band,
             ),
-            red_in_purple_band,
-        ),
-        "blue": cv2.inRange(
-            hsv, np.array([BLUE_MIN_HUE, BLUE_MIN_SATURATION, cap_min_brightness], dtype=np.uint8),
-            np.array([BLUE_MAX_HUE, 255, 255], dtype=np.uint8),
-        ),
-        "purple": cv2.bitwise_and(purple, cv2.bitwise_not(red_in_purple_band)),
-    }
+            "blue": cv2.inRange(
+                hsv, np.array([BLUE_MIN_HUE, BLUE_MIN_SATURATION, cap_min_brightness], dtype=np.uint8),
+                np.array([BLUE_MAX_HUE, 255, 255], dtype=np.uint8),
+            ),
+            "purple": cv2.bitwise_and(purple, cv2.bitwise_not(red_in_purple_band)),
+        }
+
+    else:
+        masks = {}
+        for color, intervals in color_ranges.items():
+            mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+            for low, high in intervals:
+                mask |= cv2.inRange(hsv, np.asarray(low, dtype=np.uint8),
+                                    np.asarray(high, dtype=np.uint8))
+            masks[color] = mask
+        # Ambiguous pixels cannot confidently be assigned to either cap.
+        multiple = np.count_nonzero(list(masks.values()), axis=0) > 1
+        for mask in masks.values():
+            mask[multiple] = 0
+        cap_min_brightness = min(low[2] for intervals in color_ranges.values()
+                                 for low, _ in intervals)
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     for color, mask in masks.items():

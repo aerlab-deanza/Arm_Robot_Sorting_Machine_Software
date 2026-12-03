@@ -16,8 +16,8 @@ Do this once on each computer. It needs internet and about 2 minutes. The script
 Get the code first. This needs Git. New to Git? Follow GitHub's step-by-step guide to [install Git](https://github.com/git-guides/install-git) (Windows, Mac and Linux), then [set up Git](https://docs.github.com/en/get-started/git-basics/set-up-git) with your name and email. Check it works with `git --version`.
 
 ```text
-git clone https://github.com/aerlab-deanza/Arm_Robot_Sorting_Machine.git
-cd Arm_Robot_Sorting_Machine
+git clone https://github.com/aerlab-deanza/Arm_Robot_Sorting_Machine_Software.git
+cd Arm_Robot_Sorting_Machine_Software
 ```
 
 ### Windows
@@ -87,7 +87,7 @@ Check `documentation.md` to catch up with our findings and the progress of the p
 
 [docs/documentation.md](docs/documentation.md)
 
-Check `task_delegation.md` to see what is left to do: the 3 open tasks, with steps and how to check you are done.
+The [task guide](docs/task_delegation.md) describes the ten original tasks. See the [validation results](docs/validation.md) for their software status and the remaining hardware checks.
 
 [docs/task_delegation.md](docs/task_delegation.md)
 
@@ -135,7 +135,7 @@ Arm_Robot_Sorting_Machine/
 1. **Camera.** The AMB82-Mini streams video over the network (RTSP). A USB or laptop camera works too. `camera.py` opens either one and gives the program one picture (frame) at a time.
 2. **Tray.** `tray.py` finds the black tray in the picture, keeps its outline steady, locks it, and straightens it into a top-down view.
 3. **Caps.** `caps.py` finds red, blue and purple caps, and keeps their boxes steady.
-4. **Output.** `tray_object_pipeline.py` shows six windows and prints one JSON line per second with each cap's color and position as a fraction of the tray (`u` across, `v` down, 0 to 1). The "Rectified tray / detected objects" window also shows how many caps were found. It does not give robot millimeters yet. See [what is left to do](docs/task_delegation.md).
+4. **Output.** `tray_object_pipeline.py` shows six windows and prints one JSON line per second with each cap's color and position as a fraction of the tray (`u` across, `v` down, 0 to 1). The "Rectified tray / detected objects" window also shows how many caps were found. The optional robot calibration adds base-frame positions in millimetres.
 
 ```text
 camera  ->  camera.py  ->  tray.py  ->  caps.py  ->  tray_object_pipeline.py
@@ -218,3 +218,41 @@ python vision/arm_vision.py --camera-index 0 --record arm_raw.avi
 ```powershell
 python vision/arm_vision.py --image path/to/arm.png --no-gui
 ```
+
+### Calibrate and log detections
+
+Run `python vision/tray_object_pipeline.py --camera-index 0 --snapshot tray.png` and
+press `s` in a preview window once the tray is steady. Mark interior pixels for
+each cap color in the saved top-down image. For example, a `samples.json` file
+could contain `{"red":[[90,68]],"blue":[[130,90]],"purple":[[190,104]]}`.
+Use coordinates from your own image and sample several caps if available.
+
+```bash
+python -m vision.color_calibration tray.png samples.json colors.json
+python vision/tray_object_pipeline.py --camera-index 0 --colors-file colors.json --log-file logs/run.jsonl
+```
+
+The log appends one JSON object per tracked cap per frame in both preview and
+headless modes. Headless stdout still emits one line per frame.
+
+For robot-frame coordinates, survey the tray's four corners in the robot base
+frame. Put the `[x_mm, y_mm]` pairs in `tray_corners_robot_mm` in a JSON file.
+List the top-left, top-right, bottom-right and bottom-left corners of the
+rectified tray in that order. Pass `--robot-calibration robot.json` to include
+`robot_x_mm` and `robot_y_mm` alongside `u` and `v`. Repeat the survey if the
+physical tray moves. The output gives planar targets for a downstream controller.
+
+For arm tracking, pass `--px-per-mm` with a scale measured in the camera's arm
+plane. The default is to estimate scale from the modeled arm length.
+
+### Run the tension simulation
+
+```bash
+python -m simulation.sensor_data
+python -m simulation.run_simulation --noise
+```
+
+The first command regenerates the 120-row reference CSV in `simulation/data/`.
+The replay prints one JSON line per sample. Use `--seed` for reproducible noise
+and `--window` to change the median filter's response time. The default of 15
+samples follows a sustained step after 7 intervals (0.7 s at 10 Hz).

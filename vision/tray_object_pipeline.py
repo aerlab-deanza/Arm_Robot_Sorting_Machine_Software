@@ -19,6 +19,7 @@ Example:
 
 import argparse
 import json
+from pathlib import Path
 import sys
 import time
 
@@ -27,6 +28,8 @@ import time
 # FFmpeg options before OpenCV loads.
 try:
     from .camera import lock_camera_settings, open_capture
+    from .color_calibration import load_colors
+    from .robot_coordinates import TrayToRobot
     from .tray import (  # noqa: F401  (re-exported so old imports keep working)
         TrayLock, TrayOutlineSmoother, find_tray_corners, find_tray_corners_any_light, order_corners,
         straighten_tray, tray_moved,
@@ -36,6 +39,8 @@ try:
     )
 except ImportError:
     from camera import lock_camera_settings, open_capture
+    from color_calibration import load_colors
+    from robot_coordinates import TrayToRobot
     from tray import (  # noqa: F401
         TrayLock, TrayOutlineSmoother, find_tray_corners, find_tray_corners_any_light, order_corners,
         straighten_tray, tray_moved,
@@ -86,7 +91,7 @@ def arrange_preview_windows():
 
 class FrameResult:
     """What one camera frame produced, ready to show on screen.
-d
+
     Attributes:
         overview: Camera image with the tray outline and status text drawn on it.
         dark_pixel_mask: Black-and-white tray threshold from find_tray_corners().
@@ -108,7 +113,7 @@ d
 
     def __init__(self, overview, dark_pixel_mask, tray_found=False, tray_mask=None,
                  tray_only=None, detection_view=None, color_mask=None, objects=None,
-                 tray_state="not_found"):
+                 tray_state="not_found", straight_tray=None):
         """Store the pictures and caps of one frame.
 
         Args:
@@ -122,6 +127,7 @@ d
             objects: Steady caps, or None for no caps.
             tray_state: "settling", "not_found", "finding" or "locked".
         """
+        self.straight_tray = straight_tray
         self.overview = overview
         self.dark_pixel_mask = dark_pixel_mask
         self.tray_found = tray_found
@@ -276,7 +282,8 @@ class TrayCapPipeline:
 
         straight_tray, _ = straighten_tray(frame, tray_corners)
         masks, tray_brightness, cap_min_brightness = make_color_masks(
-            straight_tray, args.object_min_saturation, args.object_min_value
+            straight_tray, args.object_min_saturation, args.object_min_value,
+            color_ranges=getattr(args, "color_ranges", None),
         )
         detections = find_objects(
             straight_tray, masks, args.object_min_area_ratio, args.object_max_aspect,
@@ -336,7 +343,8 @@ class TrayCapPipeline:
             color_mask = cv2.bitwise_or(color_mask, mask)
         return FrameResult(overview, dark_pixel_mask, True, tray_mask, tray_only,
                            detection_view, color_mask, objects,
-                           tray_state="locked" if self.tray_lock.locked else "finding")
+                           tray_state="locked" if self.tray_lock.locked else "finding",
+                           straight_tray=straight_tray)
 
 
 # The picture with the boxes is enlarged until its smaller side is at least this many
@@ -455,37 +463,31 @@ def tray_region(text):
     return left, top, right, bottom
 
 
-def result_to_json(frame_number, time_ms, result):
-    """Turn a FrameResult into one line of JSON, for programs to read.
+def cap_fields(obj, robot_mapping=None):
+    """Serialize a tracked cap. Project unrounded coordinates when calibrated."""
+    color = obj["color"]
+    fields = {
+        "color": color if color in ("red", "blue", "purple") else "unknown",
+        "u": round(obj["u"], 3),
+        "v": round(obj["v"], 3),
+        "center_x": round(obj["center_x"], 1),
+        "center_y": round(obj["center_y"], 1),
+        "box": [int(value) for value in obj["box"]],
+        "area": int(round(obj["area"])),
+    }
+    if robot_mapping is not None:
+        x, y = robot_mapping.point_mm(obj["u"], obj["v"])
+        fields.update(robot_x_mm=round(x, 3), robot_y_mm=round(y, 3))
+    return fields
 
-    Args:
-        frame_number: Number of this frame since the program started.
-        time_ms: Time of the frame, in milliseconds since 1970.
-        result: FrameResult from TrayCapPipeline.process_frame().
 
-    Returns:
-        A JSON text line (no newline) like
-        ``{"frame": 12, "time_ms": 1730000000000, "tray": "locked",
-        "caps": [{"color": "red", "u": 0.412, "v": 0.688, "center_x": 206.0,
-        "center_y": 151.4, "box": [190, 135, 32, 33], "area": 780}]}``.
-    """
-    caps = [
-        {
-            "color": obj["color"],
-            "u": round(obj["u"], 3),
-            "v": round(obj["v"], 3),
-            "center_x": round(obj["center_x"], 1),
-            "center_y": round(obj["center_y"], 1),
-            "box": [int(value) for value in obj["box"]],
-            "area": int(round(obj["area"])),
-        }
-        for obj in result.objects
-    ]
+def result_to_json(frame_number, time_ms, result, robot_mapping=None):
+    """Turn a FrameResult into a JSON line with the tray state and tracked caps."""
     return json.dumps({
         "frame": frame_number,
         "time_ms": time_ms,
         "tray": result.tray_state,
-        "caps": caps,
+        "caps": [cap_fields(obj, robot_mapping) for obj in result.objects],
     })
 
 
@@ -550,7 +552,17 @@ def parse_args(argv=None):
     parser.add_argument("--lock-camera", action="store_true",
                         help="USB camera only: freeze automatic white balance and exposure "
                              "after a short warm-up, so the picture stops changing color")
-    return parser.parse_args(argv)
+    parser.add_argument("--colors-file", type=Path, help="use measured HSV ranges from this JSON")
+    parser.add_argument("--robot-calibration", type=Path, help="JSON with surveyed tray corners in mm")
+    parser.add_argument("--log-file", type=Path, help="append one JSON record per tracked cap per frame")
+    parser.add_argument("--snapshot", type=Path, help="press s in a preview to save the raw top-down tray")
+    args = parser.parse_args(argv)
+    try:
+        args.color_ranges = load_colors(args.colors_file) if args.colors_file else None
+        args.robot_mapping = TrayToRobot.load(args.robot_calibration) if args.robot_calibration else None
+    except (OSError, TypeError, ValueError) as exc:
+        parser.error(str(exc))
+    return args
 
 
 def main():
@@ -569,18 +581,36 @@ def main():
     """
     args = parse_args()
     json_out = None
-    if args.no_gui:
-        json_out = sys.stdout
-        sys.stdout = sys.stderr   # all other messages go to stderr
     source = args.camera_index if args.camera_index is not None else args.url
     video = open_capture(source, args.transport)
+    log = None
+    try:
+        if args.log_file is not None:
+            args.log_file.parent.mkdir(parents=True, exist_ok=True)
+            log = args.log_file.open("a", encoding="utf-8", buffering=1)
+        if args.no_gui:
+            json_out = sys.stdout
+            sys.stdout = sys.stderr
+        run_capture(video, args, json_out, log)
+    finally:
+        video.release()
+        if log is not None:
+            log.close()
+        if json_out is not None:
+            sys.stdout = json_out
+        elif not args.no_gui:
+            cv2.destroyAllWindows()
+
+
+def run_capture(video, args, json_out, log):
     if args.lock_camera:
-        if isinstance(source, int):
+        if args.camera_index is not None:
             print("Camera settings: {}".format(lock_camera_settings(video)), flush=True)
         else:
             print("--lock-camera works only with a USB camera (--camera-index).", flush=True)
     print("Reading {}. {}".format(
-        source, "Press Ctrl+C to quit." if args.no_gui else "Press q in a preview window to quit."
+        args.camera_index if args.camera_index is not None else args.url,
+        "Press Ctrl+C to quit." if args.no_gui else "Press q in a preview window to quit.",
     ))
     if not args.no_gui:
         arrange_preview_windows()
@@ -603,16 +633,22 @@ def main():
 
             frame_number += 1
             now = time.monotonic()
+            time_ms = int(time.time() * 1000)
             result = pipeline.process_frame(frame, now)
 
+            if log is not None:
+                for obj in result.objects:
+                    record = {"frame": frame_number, "time_ms": time_ms,
+                              **cap_fields(obj, args.robot_mapping)}
+                    log.write(json.dumps(record) + "\n")
             if args.no_gui:
-                json_out.write(result_to_json(frame_number, int(time.time() * 1000), result) + "\n")
+                json_out.write(result_to_json(frame_number, time_ms, result, args.robot_mapping) + "\n")
                 json_out.flush()
                 continue
 
             show_results(frame, result)
             if result.tray_found and now - last_report >= 1.0:
-                print(result_to_json(frame_number, int(time.time() * 1000), result))
+                print(result_to_json(frame_number, time_ms, result, args.robot_mapping))
                 last_report = now
 
             key = cv2.waitKey(1) & 0xFF
@@ -621,14 +657,12 @@ def main():
             if key == ord("r"):
                 pipeline.reset_tray()
                 print("Re-finding the tray (r pressed).", flush=True)
+            if key == ord("s") and args.snapshot is not None and result.straight_tray is not None:
+                if not cv2.imwrite(str(args.snapshot), result.straight_tray):
+                    raise SystemExit(f"Could not save tray snapshot to {args.snapshot}")
+                print(f"Saved tray snapshot to {args.snapshot}", flush=True)
     except KeyboardInterrupt:
         pass   # Ctrl+C is the normal way to stop with --no-gui
-    finally:
-        video.release()
-        if args.no_gui:
-            sys.stdout = json_out
-        else:
-            cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":

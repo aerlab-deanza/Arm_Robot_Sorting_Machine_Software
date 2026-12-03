@@ -35,6 +35,17 @@ def order_corners(points):
     return np.roll(clockwise, -top_left, axis=0).astype(np.float32)
 
 
+def four_main_corners(hull):
+    """Reduce an ordered convex hull by removing the least significant corner first."""
+    points = np.asarray(hull, dtype=np.float32).reshape(-1, 2)
+    while len(points) > 4:
+        before = points - np.roll(points, 1, axis=0)
+        after = np.roll(points, -1, axis=0) - points
+        triangle_area = np.abs(before[:, 0] * after[:, 1] - before[:, 1] * after[:, 0])
+        points = np.delete(points, np.argmin(triangle_area), axis=0)
+    return points
+
+
 def find_tray_corners(frame, min_hue, max_hue, min_saturation, min_brightness,
                       max_saturation, max_brightness, min_area_ratio, gap_fill_size,
                       region=None):
@@ -117,10 +128,17 @@ def find_tray_corners(frame, min_hue, max_hue, min_saturation, min_brightness,
         if not 1.2 <= aspect_ratio <= 8.0 or rectangularity < 0.48:
             continue
 
-        perimeter = cv2.arcLength(hull, True)
-        simplified = cv2.approxPolyDP(hull, 0.04 * perimeter, True)
-        if len(simplified) == 4 and cv2.isContourConvex(simplified):
-            corners = order_corners(simplified)
+        main_corners = four_main_corners(hull)
+        if len(main_corners) == 4:
+            corners = order_corners(main_corners)
+            # Prefer the cleaner contour approximation when the two methods agree
+            # within the radius of the closing kernel. A cable can pull this
+            # approximation away from the dominant corners of the tray.
+            simplified = cv2.approxPolyDP(hull, 0.04 * cv2.arcLength(hull, True), True)
+            if len(simplified) == 4:
+                clean = order_corners(simplified)
+                if np.linalg.norm(clean - corners, axis=1).max() <= kernel_size // 2:
+                    corners = clean
         elif rectangularity >= 0.58:
             # Foam texture can make the outline irregular; use the rotated
             # rectangle only when the candidate itself is fairly rectangular.

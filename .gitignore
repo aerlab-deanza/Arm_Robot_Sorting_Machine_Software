@@ -12,3 +12,4 @@ docs/animations/arm_vision_video/media/
 docs/animations/arm_vision_video/*.mp4
 
 .venv/
+logs/

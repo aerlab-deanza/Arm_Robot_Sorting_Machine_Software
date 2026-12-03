@@ -14,6 +14,7 @@ Run on an image or video:
     python vision/arm_vision.py --camera-index 0
 """
 import argparse
+from collections import deque
 import json
 import sys
 from pathlib import Path
@@ -99,9 +100,8 @@ def _longest_path(skeleton, base_xy=None, max_base_distance=None):
 
     Args:
         skeleton: Boolean skeleton picture.
-        base_xy: Known base (x, y). If given, the path starts at the skeleton point
-            nearest to it and runs to the farthest point of the same piece, so other
-            dark shapes (sleeve, laptop) cannot win. None = the longest path anywhere.
+        base_xy: Known base (x, y). Select the nearest component and snap to its
+            closest nearby endpoint. None = the longest path anywhere.
         max_base_distance: With a base: give up if the skeleton is farther than this.
     """
     ys, xs = np.nonzero(skeleton)
@@ -131,6 +131,12 @@ def _longest_path(skeleton, base_xy=None, max_base_distance=None):
         members = np.nonzero(label == label[start])[0]
         if len(members) < 4:
             return None
+        degree = graph.getnnz(axis=0) + graph.getnnz(axis=1)
+        endpoints = members[degree[members] == 1]
+        if endpoints.size:
+            endpoint = endpoints[np.argmin(gap[endpoints])]
+            if max_base_distance is None or gap[endpoint] <= max_base_distance:
+                start = endpoint
         dist, pred = dijkstra(graph, directed=False, indices=start, return_predecessors=True)
         end = members[np.argmax(np.where(np.isfinite(dist[members]), dist[members], -1))]
         path = [end]
@@ -355,7 +361,7 @@ class ShapeSmoother:
 
     A frame is "bad" when the arm is not found, the fit is poor, or the arm
     length jumps (hand or shadow joined the arm). Then the last good values are
-    held for up to `hold_frames` frames.
+    held for up to `hold_frames` frames. A seven-frame median cleans the tip before blending.
 
     Attributes:
         alpha: Blend of the new frame (0-1). Smaller = steadier but slower.
@@ -371,6 +377,7 @@ class ShapeSmoother:
         self.max_length_jump = max_length_jump
         self.max_fit_error = max_fit_error
         self.tip = self.kappa = self.length = None
+        self.recent_tips = deque(maxlen=7)
         self.bad_in_a_row = 0
 
     def update(self, result):
@@ -379,11 +386,14 @@ class ShapeSmoother:
         if good:
             length = result["pcc"]["length"]
             # use the flexible fit for the error: an S-shaped arm is not a bad frame
-            good = result["poly"]["rms_px"] <= self.max_fit_error * length
+            length_px = length * (result.get("px_per_mm") or 1.0)
+            good = result["poly"]["rms_px"] <= self.max_fit_error * length_px
             if good and self.length is not None:
                 good = abs(length - self.length) <= self.max_length_jump * self.length
         if good:
-            new = (np.array(result["tip"]), result["pcc"]["kappa"], result["pcc"]["length"])
+            self.recent_tips.append(result["tip"])
+            # A short median rejects isolated spikes before exponential smoothing.
+            new = (np.median(self.recent_tips, axis=0), result["pcc"]["kappa"], length)
             if self.tip is None:
                 self.tip, self.kappa, self.length = new
             else:
@@ -396,6 +406,7 @@ class ShapeSmoother:
         self.bad_in_a_row += 1
         if self.bad_in_a_row > self.hold_frames:  # lost for too long: forget, start fresh
             self.tip = self.kappa = self.length = None
+            self.recent_tips.clear()
         return False
 
 
@@ -414,7 +425,11 @@ def parse_args():
                         help="arm base in pixels (after the crop). Without it: click it in the first picture")
     parser.add_argument("--record", metavar="FILE.avi",
                         help="save the raw camera picture (no drawings) to a video file (.avi is safest)")
-    return parser.parse_args()
+    parser.add_argument("--px-per-mm", type=float, help="measured image scale in the arm plane")
+    args = parser.parse_args()
+    if args.px_per_mm is not None and (not np.isfinite(args.px_per_mm) or args.px_per_mm <= 0):
+        parser.error("--px-per-mm must be finite and positive")
+    return args
 
 
 def pick_base(frame):
@@ -455,7 +470,7 @@ def main():
 
     base = tuple(args.base) if args.base else None
     smoother = ShapeSmoother()
-    px_per_mm = None  # found from ARM_LENGTH_MM in the first CALIBRATION_FRAMES good frames
+    px_per_mm = args.px_per_mm  # Otherwise estimate from ARM_LENGTH_MM.
     lengths_px = []
     writer = None
     count = 0
@@ -503,6 +518,8 @@ def main():
     finally:
         if writer is not None:
             writer.release()
+        if cap is not None:
+            cap.release()
     if count == 0:
         sys.exit("No picture received. Wrong --camera-index, or the camera is busy.")
 
